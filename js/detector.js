@@ -1,110 +1,153 @@
-// Card detector: works on small grayscale frames (e.g. 120x160).
-// Background subtraction against the empty bed, exposure-gain normalization,
-// largest blob -> row-filled -> second moments -> rotated rectangle.
-// Pure logic, no DOM, so it can be unit-tested in Node.
+// Card detector v2. Works on small RGB frames (160x120 landscape).
+//
+// How it finds a card:
+//  1. Calibrate: learn the empty bed from 10 frames. Per pixel: median color AND how much
+//     that pixel flickers on its own (sensor noise). Noisy pixels get a higher threshold.
+//  2. Each frame: undo auto-exposure / white-balance drift (per-channel gain, measured on
+//     the outer ring of the frame, which is nearly always empty bed).
+//  3. Changed pixels = color differs from the bed by more than that pixel's own noise.
+//     Color (not just brightness) is used, so a cream card on a beige table still shows up.
+//  4. Clean up (close holes, drop speckle), take the largest blob, fit a rotated rectangle.
+//  5. Accept it as a card if it is card-shaped and not touching the frame edge (a hand is).
+// Pure logic, no DOM, so it runs in tests.
 
 export class CardDetector {
   constructor(w, h, opts = {}) {
     this.w = w; this.h = h; this.n = w * h;
     this.o = Object.assign({
-      diffThresh: 22,      // gray levels after gain normalization
-      minArea: 0.03,       // fraction of frame
-      maxArea: 0.85,
-      minAspect: 1.15, maxAspect: 2.4,
-      minRectFit: 0.86, maxRectFit: 1.12,
-      motionStill: 2.2,    // mean abs frame-to-frame change considered "still"
-      bgLearn: 0.08,
+      minThresh: 16,       // minimum color distance (sum of 3 channels) to count as changed
+      noiseK: 3.5,         // threshold = noiseK x the pixel's own noise (3x3 average), if that is larger
+      minArea: 0.025, maxArea: 0.8,
+      minAspect: 1.08, maxAspect: 2.8,
+      minRectFit: 0.78, maxRectFit: 1.15,
+      calFrames: 10,
+      bgLearn: 0.05,
     }, opts);
-    this.bg = null;
+    this.bg = null; this.noise = null; this.thr = null;
     this.prev = null;
     this.mask = new Uint8Array(this.n);
+    this.dist = new Float32Array(this.n);
     this.tmp = new Uint8Array(this.n);
     this.lab = new Int32Array(this.n);
     this.stack = new Int32Array(this.n);
-    this.bgFrames = [];
+    this.cal = [];
+    this.ring = this.makeRing();
   }
 
-  reset() { this.bg = null; this.prev = null; this.bgFrames = []; }
+  reset() { this.bg = null; this.prev = null; this.cal = []; }
+  get ready() { return !!this.bg; }
 
-  // Border ring (outer ~8%) is almost always empty bed: use it to undo auto-exposure swings.
-  gain(g) {
-    if (!this.bg) return 1;
-    const { w, h } = this, bw = Math.max(2, Math.round(w * 0.08)), bh = Math.max(2, Math.round(h * 0.08));
-    const r = [];
-    for (let y = 0; y < h; y += 2) {
-      const edgeY = y < bh || y >= h - bh;
-      for (let x = 0; x < w; x += 2) {
-        if (!edgeY && x >= bw && x < w - bw) continue;
-        const b = this.bg[y * w + x];
-        if (b > 6) r.push(g[y * w + x] / b);
+  makeRing() {
+    const { w, h } = this, bw = Math.max(2, Math.round(w * 0.07)), bh = Math.max(2, Math.round(h * 0.07)), r = [];
+    for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2)
+      if (y < bh || y >= h - bh || x < bw || x >= w - bw) r.push(y * w + x);
+    return Int32Array.from(r);
+  }
+
+  // rgb: Uint8ClampedArray (RGBA, length 4n). Returns true once calibrated.
+  learnBackground(rgb) {
+    this.cal.push(Uint8ClampedArray.from(rgb));
+    if (this.cal.length < this.o.calFrames) return false;
+    const n = this.n, F = this.cal.length, bg = new Float32Array(n * 3), noise = new Float32Array(n);
+    const v = new Float32Array(F);
+    for (let i = 0; i < n; i++) {
+      let dev = 0;
+      for (let c = 0; c < 3; c++) {
+        for (let k = 0; k < F; k++) v[k] = this.cal[k][i * 4 + c];
+        v.sort();
+        const med = v[F >> 1];
+        bg[i * 3 + c] = med;
+        let s = 0; for (let k = 0; k < F; k++) s += Math.abs(v[k] - med);
+        dev += s / F;
       }
+      noise[i] = dev;
     }
-    if (r.length < 10) return 1;
-    r.sort((a, b) => a - b);
-    return Math.min(3, Math.max(0.33, r[r.length >> 1]));
-  }
-
-  // Learn the empty bed from a few frames (per-pixel median). Returns true once ready.
-  learnBackground(g) {
-    this.bgFrames.push(Float32Array.from(g));
-    if (this.bgFrames.length < 6) return false;
-    const bg = new Float32Array(this.n);
-    const vals = new Float32Array(this.bgFrames.length);
-    for (let i = 0; i < this.n; i++) {
-      for (let k = 0; k < this.bgFrames.length; k++) vals[k] = this.bgFrames[k][i];
-      vals.sort();
-      bg[i] = vals[vals.length >> 1];
+    // average the noise map over 3x3 so one lucky frame does not make a pixel hair-trigger
+    const thr = new Float32Array(n), { w, h } = this;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      let m = 0, c = 0;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const yy = y + dy, xx = x + dx;
+        if (yy < 0 || yy >= h || xx < 0 || xx >= w) continue;
+        m += noise[yy * w + xx]; c++;
+      }
+      thr[y * w + x] = Math.max(this.o.minThresh, this.o.noiseK * m / c);
     }
-    this.bg = bg; this.bgFrames = [];
+    this.bg = bg; this.noise = noise; this.thr = thr; this.cal = [];
+    let mn = 0; for (let i = 0; i < n; i++) mn += noise[i]; this.noiseMean = mn / n;
     return true;
   }
 
-  analyze(g) {
+  // Per-channel gain from the outer ring: undoes auto-exposure and white-balance drift.
+  gain(rgb) {
+    const k = [1, 1, 1];
+    if (!this.bg) return k;
+    const r = new Float32Array(this.ring.length);
+    for (let c = 0; c < 3; c++) {
+      let m = 0;
+      for (const i of this.ring) { const b = this.bg[i * 3 + c]; if (b > 8) r[m++] = rgb[i * 4 + c] / b; }
+      if (m < 10) continue;
+      const s = r.subarray(0, m).sort();
+      k[c] = Math.min(3, Math.max(0.33, s[m >> 1]));
+    }
+    return k;
+  }
+
+  analyze(rgb) {
     const { w, h, n, o } = this;
+    // global motion: mean change vs the previous frame (only used to spot a moving phone)
     let motion = 99;
     if (this.prev) {
       let s = 0;
-      for (let i = 0; i < n; i += 2) s += Math.abs(g[i] - this.prev[i]);
-      motion = s / (n / 2);
+      for (let i = 0; i < n; i += 3) s += Math.abs(rgb[i * 4 + 1] - this.prev[i * 4 + 1]);
+      motion = s / (n / 3);
     }
     const prev = this.prev;
-    this.prev = Float32Array.from(g);
+    this.prev = Uint8ClampedArray.from(rgb);
     if (!this.bg) return { motion, present: false, reason: 'no-bg' };
 
-    const k = this.gain(g);
-    const m = this.mask;
+    const k = this.gain(rgb), m = this.mask, bg = this.bg, thr = this.thr;
     let cnt = 0;
     for (let i = 0; i < n; i++) {
-      m[i] = Math.abs(g[i] / k - this.bg[i]) > o.diffThresh ? 1 : 0;
-      cnt += m[i];
+      const d = Math.abs(rgb[i * 4] / k[0] - bg[i * 3]) + Math.abs(rgb[i * 4 + 1] / k[1] - bg[i * 3 + 1]) + Math.abs(rgb[i * 4 + 2] / k[2] - bg[i * 3 + 2]);
+      this.dist[i] = d;
+      m[i] = d > thr[i] ? 1 : 0; cnt += m[i];
     }
-    this.erode(m, this.tmp); this.dilate(this.tmp, m);   // open: drop speckle
+    // close (fill pinholes where card art matches the bed), then open (drop speckle)
+    this.dilate(m, this.tmp); this.erode(this.tmp, m);
+    this.erode(m, this.tmp); this.dilate(this.tmp, m);
 
     const blob = this.largestBlob(m);
-    const res = { motion, gain: k, present: false, blob, coverage: cnt / n };
+    const res = { motion, gain: k, present: false, blob, coverage: cnt / n, mask: m };
     const af = blob ? blob.area / n : 0;
-    res.empty = af < 0.01 && res.coverage < 0.015;
-    if (res.empty && motion < o.motionStill) this.updateBg(g, k);
+    res.empty = af < 0.008 && res.coverage < 0.02;
+    if (res.empty && motion < 3 + this.noiseMean) this.updateBg(rgb, k);
     if (!blob || af < o.minArea) { res.reason = res.empty ? 'empty' : 'small'; return res; }
     if (af > o.maxArea) { res.reason = 'huge'; return res; }
-    // a card must not touch the frame edge (a hand reaching in does)
     if (blob.x0 <= 0 || blob.y0 <= 0 || blob.x1 >= w - 1 || blob.y1 >= h - 1) { res.reason = 'edge'; return res; }
     if (blob.aspect < o.minAspect || blob.aspect > o.maxAspect) { res.reason = 'aspect'; return res; }
     if (blob.rectFit < o.minRectFit || blob.rectFit > o.maxRectFit) { res.reason = 'shape'; return res; }
-    // motion inside the card's box: a small moving region barely moves the global mean
+    // motion inside the card's box, relative to the bed's own noise (1.0 = just noise)
     if (prev) {
       let s = 0, c = 0;
-      for (let y = blob.y0; y <= blob.y1; y++) for (let x = blob.x0; x <= blob.x1; x++) { s += Math.abs(g[y * w + x] - prev[y * w + x]); c++; }
-      res.localMotion = s / Math.max(c, 1);
+      for (let y = blob.y0; y <= blob.y1; y += 2) for (let x = blob.x0; x <= blob.x1; x += 2) {
+        const i = (y * w + x) * 4; s += Math.abs(rgb[i + 1] - prev[i + 1]); c++;
+      }
+      res.localMotion = (s / Math.max(c, 1)) / (this.noiseMean / 3 + 1.2);
     } else res.localMotion = 99;
     res.present = true;
-    res.sig = this.signature(g, k, blob);
+    res.sig = this.signature(rgb, k, blob);
     return res;
   }
 
-  updateBg(g, k) {
-    const a = this.o.bgLearn;
-    for (let i = 0; i < this.n; i++) this.bg[i] = this.bg[i] * (1 - a) + (g[i] / k) * a;
+  // Slow drift tracking: only pixels that clearly still look like bed are updated,
+  // so a faint card can never be "learned" into the background.
+  updateBg(rgb, k) {
+    const a = this.o.bgLearn, bg = this.bg, d = this.dist, thr = this.thr;
+    for (let i = 0; i < this.n; i++) {
+      if (d[i] > thr[i] * 0.6) continue;
+      for (let c = 0; c < 3; c++) bg[i * 3 + c] = bg[i * 3 + c] * (1 - a) + (rgb[i * 4 + c] / k[c]) * a;
+    }
   }
 
   erode(src, dst) {
@@ -119,9 +162,9 @@ export class CardDetector {
   dilate(src, dst) {
     const { w, h } = this;
     dst.fill(0);
-    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const i = y * w + x;
-      dst[i] = src[i] | src[i - 1] | src[i + 1] | src[i - w] | src[i + w];
+      dst[i] = src[i] | (x > 0 && src[i - 1]) | (x < w - 1 && src[i + 1]) | (y > 0 && src[i - w]) | (y < h - 1 && src[i + w]);
     }
   }
 
@@ -147,7 +190,7 @@ export class CardDetector {
     }
     if (!best || bestSize < 20) return null;
 
-    // Row-fill the component (cards are convex; dark picture areas leave holes in the diff)
+    // Row-fill the component (cards are convex; picture areas that match the bed leave holes)
     let area = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
     let x0 = w, y0 = h, x1 = -1, y1 = -1;
     for (let y = 0; y < h; y++) {
@@ -172,8 +215,8 @@ export class CardDetector {
     return { area, cx, cy, angle, L, S, aspect: L / S, rectFit: area / (L * S), x0, y0, x1, y1 };
   }
 
-  // 16x10 normalized appearance signature inside the card's bounding box.
-  signature(g, k, b) {
+  // 16x10 normalized brightness signature inside the card's box: tells front from back.
+  signature(rgb, k, b) {
     const { w } = this, GX = 16, GY = 10;
     const out = new Float32Array(GX * GY);
     const bw = b.x1 - b.x0 + 1, bh = b.y1 - b.y0 + 1;
@@ -181,11 +224,13 @@ export class CardDetector {
       const xa = b.x0 + Math.floor(i * bw / GX), xb = Math.max(b.x0 + Math.floor((i + 1) * bw / GX), xa + 1);
       const ya = b.y0 + Math.floor(j * bh / GY), yb = Math.max(b.y0 + Math.floor((j + 1) * bh / GY), ya + 1);
       let s = 0, c = 0;
-      for (let y = ya; y < yb; y++) for (let x = xa; x < xb; x++) { s += g[y * w + x] / k; c++; }
-      out[j * GX + i] = s / Math.max(c, 1);
+      for (let y = ya; y < yb; y++) for (let x = xa; x < xb; x++) {
+        const p = (y * w + x) * 4; s += rgb[p] / k[0] + rgb[p + 1] / k[1] + rgb[p + 2] / k[2]; c++;
+      }
+      out[j * GX + i] = s / Math.max(c, 1) / 3;
     }
     let mean = 0; for (const v of out) mean += v; mean /= out.length;
-    let sd = 0; for (const v of out) sd += (v - mean) ** 2; sd = Math.sqrt(sd / out.length) + 4;
+    let sd = 0; for (const v of out) sd += (v - mean) ** 2; sd = Math.sqrt(sd / out.length) + 14;   // floor: plain backs must not amplify noise
     for (let i = 0; i < out.length; i++) out[i] = (out[i] - mean) / sd;
     return { v: out, mean };
   }
@@ -200,32 +245,61 @@ export function sigDistance(a, b) {
 }
 
 // Capture flow: decides when to shoot. Feed it detector results; it returns events.
+// Steady = the card's outline has not moved for N frames (robust to sensor noise),
+// with hysteresis: a single missed frame does not reset anything.
 export class CaptureFlow {
   constructor(opts = {}) {
-    this.o = Object.assign({ stillFrames: 5, diffSig: 0.55, singleSided: false, motionStill: 2.2 }, opts);
-    this.state = 'front';       // which side we want next: front | back
-    this.still = 0;
-    this.lastSig = null;        // sig of the last captured side
-    this.sawGap = true;         // bed was empty since the last capture
+    this.o = Object.assign({ stillFrames: 5, diffSig: 0.5, singleSided: false, missFrames: 3, emptyFrames: 3 }, opts);
+    this.state = 'front';
+    this.still = 0; this.miss = 0; this.emptyRun = 0;
+    this.lastSig = null;
+    this.sawGap = true;
     this.paused = false;
+    this.ref = null;            // outline we are timing stillness against
+    this.smooth = null;         // smoothed outline, for a calm overlay
+    this.lastPresent = null;
+  }
+
+  steady(b) {
+    const r = this.ref;
+    if (!r) return false;
+    const tol = 0.012 * Math.max(b.L, 20) + 0.6;
+    return Math.abs(b.cx - r.cx) < tol && Math.abs(b.cy - r.cy) < tol && Math.abs(b.L - r.L) < tol * 1.5 && Math.abs(b.S - r.S) < tol * 1.5;
+  }
+
+  smoothBlob(b) {
+    if (!this.smooth || Math.hypot(b.cx - this.smooth.cx, b.cy - this.smooth.cy) > 6) { this.smooth = { ...b }; return this.smooth; }
+    const a = 0.35, s = this.smooth;
+    for (const k of ['cx', 'cy', 'L', 'S']) s[k] += (b[k] - s[k]) * a;
+    let da = b.angle - s.angle; while (da > Math.PI / 2) da -= Math.PI; while (da < -Math.PI / 2) da += Math.PI;
+    s.angle += da * a;
+    return s;
   }
 
   step(r) {
     if (this.paused) return { type: 'paused' };
     if (!r.present) {
-      this.still = 0;
-      if (r.empty) this.sawGap = true;
+      this.miss++;
+      this.emptyRun = r.empty ? this.emptyRun + 1 : 0;
+      if (this.emptyRun >= this.o.emptyFrames) this.sawGap = true;
+      if (this.miss <= this.o.missFrames && this.lastPresent) return { type: 'settling', progress: this.still / this.o.stillFrames, blob: this.smooth, held: true };
+      this.still = 0; this.ref = null; this.smooth = null; this.lastPresent = null;
       return { type: r.empty ? 'waiting' : 'unsure', reason: r.reason };
     }
+    this.miss = 0; this.emptyRun = 0;
+    this.lastPresent = r;
+    const blob = this.smoothBlob(r.blob);
     const d = sigDistance(r.sig, this.lastSig);
     if (!(this.sawGap || d > this.o.diffSig)) {
-      this.still = 0;
-      return { type: this.state === 'back' ? 'need-flip' : 'need-next', dist: d };
+      this.still = 0; this.ref = null;
+      return { type: this.state === 'back' ? 'need-flip' : 'need-next', dist: d, blob };
     }
-    this.still = r.motion < this.o.motionStill && (r.localMotion ?? 0) < this.o.motionStill * 1.6 ? this.still + 1 : 0;
-    if (this.still < this.o.stillFrames) return { type: 'settling', progress: this.still / this.o.stillFrames };
-    this.still = 0;
-    return { type: 'shoot', side: this.state, dist: d };
+    const calm = (r.localMotion ?? 0) < 3.0;
+    if (this.steady(r.blob) && calm) this.still++;
+    else { this.still = 0; this.ref = { ...r.blob }; }
+    if (this.still < this.o.stillFrames) return { type: 'settling', progress: this.still / this.o.stillFrames, blob };
+    this.still = 0; this.ref = null;
+    return { type: 'shoot', side: this.state, dist: d, blob };
   }
 
   shot(side, sig) {
@@ -234,5 +308,5 @@ export class CaptureFlow {
     this.state = side === 'front' && !this.o.singleSided ? 'back' : 'front';
   }
 
-  restart() { this.state = 'front'; this.lastSig = null; this.sawGap = true; this.still = 0; }
+  restart() { this.state = 'front'; this.lastSig = null; this.sawGap = true; this.still = 0; this.ref = null; }
 }
