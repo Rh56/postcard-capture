@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Capture detector test</title>
+<style>body{font:14px ui-monospace,monospace;background:#111;color:#eee;padding:16px} .ok{color:#3ddc84} .bad{color:#ff6b6b} img{height:70px;margin:2px;background:#222}</style></head>
+<body>
+<h3>Detector test: simulated stand, virtual clock (80 ms per analysis frame)</h3>
+<div id="out">running…</div>
+<div id="shots"></div>
+<script type="module">
+import { CardDetector, CaptureFlow } from './js/detector.js';
+import { demoScene } from './js/demo.js';
+
+const scene = demoScene();
+const AW = 120, AH = 160, CARDS = 6, dt = 0.08;
+const sm = document.createElement('canvas'); sm.width = AW; sm.height = AH;
+const sc = sm.getContext('2d', { willReadFrequently: true });
+function grab() {
+  sc.drawImage(scene.canvas, 0, 0, AW, AH);
+  const d = sc.getImageData(0, 0, AW, AH).data; const g = new Float32Array(AW * AH);
+  for (let i = 0, j = 0; i < g.length; i++, j += 4) g[i] = 0.299 * d[j] + 0.587 * d[j + 1] + 0.114 * d[j + 2];
+  return g;
+}
+const det = new CardDetector(AW, AH);
+const flow = new CaptureFlow({ stillFrames: 5 });
+for (let i = 0; i < 6; i++) { scene.draw(5.58); det.learnBackground(grab()); }   // empty bed
+const shots = [];
+for (let t = 0; t < CARDS * scene.period; t += dt) {
+  scene.draw(t);
+  const r = det.analyze(grab());
+  const ev = flow.step(r);
+  if (ev.type === 'shoot') {
+    const card = Math.floor(t / scene.period), u = t - card * scene.period;
+    shots.push({ t: +t.toFixed(2), card, u: +u.toFixed(2), side: ev.side, aspect: +r.blob.aspect.toFixed(2), angleDeg: +(r.blob.angle * 57.3).toFixed(1) });
+    flow.shot(ev.side, r.sig);
+    const im = new Image(); im.src = scene.canvas.toDataURL('image/jpeg', 0.5); document.getElementById('shots').append(im);
+  }
+}
+// expected: per card exactly one front with u in (1.1, 2.4) and one back with u in (3.4, 4.8)
+let pass = shots.length === CARDS * 2;
+for (let c = 0; c < CARDS; c++) {
+  const f = shots.filter((s) => s.card === c && s.side === 'front'), b = shots.filter((s) => s.card === c && s.side === 'back');
+  if (f.length !== 1 || b.length !== 1 || !(f[0].u > 1.1 && f[0].u < 2.4) || !(b[0].u > 3.4 && b[0].u < 4.8)) pass = false;
+}
+window.result = { pass, shots };
+document.getElementById('out').innerHTML = `<p class="${pass ? 'ok' : 'bad'}">${pass ? 'PASS' : 'FAIL'}: ${shots.length} shots for ${CARDS} cards</p><pre>${shots.map((s) => JSON.stringify(s)).join('\n')}</pre>`;
+</script>
+</body></html>

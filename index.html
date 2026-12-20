@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#141414">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>Postcard Capture</title>
+<style>
+  :root { --bg:#141414; --fg:#f3efe6; --dim:#8d8a83; --line:#2a2a2a; --go:#3ddc84; --warn:#ffb020; --flip:#5aa9ff; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:16px/1.3 -apple-system, "SF Pro Text", Helvetica, sans-serif; overflow:hidden; }
+  body { display:flex; flex-direction:column; padding:env(safe-area-inset-top) 14px env(safe-area-inset-bottom); max-width:520px; margin:0 auto; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:10px 0 8px; }
+  header h1 { font-size:15px; font-weight:600; letter-spacing:.02em; margin:0; }
+  header .meta { font:12px ui-monospace, Menlo, monospace; color:var(--dim); }
+  .viewer { position:relative; border-radius:14px; overflow:hidden; background:#000; aspect-ratio:3/4; max-height:42vh; align-self:center; width:auto; height:42vh; }
+  .viewer video, .viewer canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:fill; }
+  #flash { position:absolute; inset:0; background:#fff; opacity:0; pointer-events:none; }
+  #flash.go { animation:flash .35s ease-out; }
+  @keyframes flash { from { opacity:.85 } to { opacity:0 } }
+  .status { padding:14px 2px 6px; min-height:104px; }
+  #big { font-size:44px; font-weight:700; letter-spacing:-.02em; line-height:1.05; }
+  #small { font-size:16px; color:var(--dim); margin-top:6px; min-height:20px; font-variant-numeric:tabular-nums; }
+  body[data-state="settling"] #big { color:var(--warn); }
+  body[data-state="flip"] #big { color:var(--flip); }
+  body[data-state="next"] #big { color:var(--go); }
+  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin:6px 0 10px; }
+  .stat { border:1px solid var(--line); border-radius:10px; padding:8px 10px; }
+  .stat b { display:block; font:600 22px ui-monospace, Menlo, monospace; }
+  .stat span { font-size:11px; color:var(--dim); text-transform:uppercase; letter-spacing:.06em; }
+  .last { display:flex; gap:8px; align-items:center; margin-bottom:8px; min-height:56px; }
+  .last img { height:56px; max-width:48%; object-fit:contain; background:#222; border-radius:6px; }
+  .last img:not([src]) { visibility:hidden; }
+  #up-state { font-size:13px; color:var(--dim); margin-bottom:10px; }
+  body.up-err #up-state { color:var(--warn); }
+  .bar { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:auto; padding-bottom:10px; }
+  button { font:inherit; font-size:14px; color:var(--fg); background:#1f1f1f; border:1px solid var(--line); border-radius:12px; padding:13px 6px; }
+  button.on { background:var(--fg); color:var(--bg); }
+  #btn-start { position:absolute; left:16px; right:16px; bottom:16px; font-size:18px; font-weight:600; padding:16px; background:var(--fg); color:var(--bg); border:0; }
+  body.running #btn-start, body:not(.running) .bar .live { display:none; }
+  #intro { position:absolute; inset:0 0 80px; display:flex; align-items:center; justify-content:center; padding:20px; color:var(--dim); font-size:14px; text-align:center; }
+  body.running #intro { display:none; }
+  #toast { position:fixed; left:50%; bottom:90px; transform:translate(-50%,20px); background:var(--fg); color:var(--bg); padding:10px 14px; border-radius:10px; font-size:14px; opacity:0; transition:.25s; pointer-events:none; max-width:90vw; }
+  #toast.show { opacity:1; transform:translate(-50%,0); }
+  #sheet { position:fixed; inset:0; background:var(--bg); padding:calc(env(safe-area-inset-top) + 12px) 16px 24px; overflow:auto; transform:translateY(100%); transition:transform .25s; }
+  #sheet.open { transform:none; }
+  #sheet > * { max-width:520px; margin-left:auto; margin-right:auto; }
+  #sheet h2 { font-size:22px; margin:6px auto 14px; }
+  #sheet h3 { font-size:12px; color:var(--dim); text-transform:uppercase; letter-spacing:.08em; margin:22px auto 8px; }
+  label { display:block; font-size:13px; color:var(--dim); margin:10px 0 4px; }
+  input, select { width:100%; font:16px ui-monospace, Menlo, monospace; color:var(--fg); background:#1f1f1f; border:1px solid var(--line); border-radius:10px; padding:11px; }
+  input[type=checkbox] { width:auto; vertical-align:middle; }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+  #set-msg { font-size:13px; color:var(--dim); margin-top:8px; min-height:18px; }
+  .help { font-size:13px; color:var(--dim); line-height:1.45; }
+  .help code { color:var(--fg); }
+  #demo-note { position:absolute; top:8px; left:8px; font:11px ui-monospace,monospace; background:rgba(0,0,0,.6); padding:3px 6px; border-radius:6px; }
+</style>
+</head>
+<body data-state="idle">
+<header>
+  <h1>Postcard Capture</h1>
+  <div class="meta">Box <span id="box">A</span> · <span id="res">—</span></div>
+</header>
+
+<div class="viewer">
+  <video id="video" playsinline muted></video>
+  <canvas id="overlay"></canvas>
+  <div id="flash"></div>
+  <div id="demo-note" hidden>DEMO CAMERA</div>
+  <div id="intro">Lay the phone screen up on the stand, top edge against the stop. Clear the bed, then tap Start.</div>
+  <button id="btn-start">Start</button>
+</div>
+
+<div class="status">
+  <div id="big">Ready</div>
+  <div id="small"></div>
+</div>
+
+<div class="stats">
+  <div class="stat"><b id="count">0</b><span>This session</span></div>
+  <div class="stat"><b id="pending">0</b><span>To upload</span></div>
+  <div class="stat"><b id="last-id">—</b><span>Last card</span></div>
+</div>
+<div class="last"><img id="last-front" alt=""><img id="last-back" alt=""></div>
+<div id="up-state"></div>
+
+<div class="bar">
+  <button id="btn-pause" class="live">Pause</button>
+  <button id="btn-redo" class="live">Redo last</button>
+  <button id="btn-recal" class="live">Recalibrate</button>
+  <button id="btn-single">Front only</button>
+  <button id="btn-torch" class="live" hidden>Light</button>
+  <button id="btn-settings">Settings</button>
+</div>
+
+<div id="toast"></div>
+
+<div id="sheet">
+  <h2>Settings</h2>
+  <h3>Upload to GitHub</h3>
+  <div>
+    <div class="row">
+      <div><label>Owner</label><input id="set-owner" autocapitalize="off" autocomplete="off" placeholder="your GitHub name"></div>
+      <div><label>Repo</label><input id="set-repo" autocapitalize="off" autocomplete="off"></div>
+    </div>
+    <label>Branch</label><input id="set-branch" autocapitalize="off">
+    <label>Token (fine-grained, this repo only, Contents read and write)</label>
+    <input id="set-token" type="password" autocapitalize="off" autocomplete="off">
+    <button id="set-test" style="margin-top:10px;width:100%">Test connection</button>
+    <div id="set-msg"></div>
+  </div>
+  <h3>Cards</h3>
+  <div>
+    <div class="row">
+      <div><label>Box label</label><input id="set-box" autocapitalize="characters"></div>
+      <div><label>Next slot</label><input id="set-nextSlot" type="number" min="1" inputmode="numeric"></div>
+    </div>
+    <p class="help">Each card gets an ID like <code>A037</code>: box A, slot 37. File cards into the box in capture order so you can find them when they sell.</p>
+  </div>
+  <h3>Camera</h3>
+  <div>
+    <label>Camera</label><select id="set-camera"></select>
+    <p class="help">Pick <code>Back Camera</code> (the plain wide one). The combined cameras switch to macro on their own.</p>
+    <div class="row">
+      <div><label>Rotate image</label><select id="set-rotate"><option value="0">0°</option><option value="90">90°</option><option value="180">180°</option><option value="270">270°</option></select></div>
+      <div><label>Speed</label><select id="set-speed"><option value="fast">Fast</option><option value="normal">Normal</option><option value="careful">Careful</option></select></div>
+    </div>
+    <label><input id="set-voice" type="checkbox"> Say “Flip” and “Next” out loud</label>
+    <button id="set-close" style="margin-top:22px;width:100%;background:var(--fg);color:var(--bg);font-weight:600">Done</button>
+  </div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
