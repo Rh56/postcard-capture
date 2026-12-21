@@ -37,6 +37,15 @@ function b64(blob) {
   });
 }
 
+// The ID git gives a file, so we can tell whether GitHub already has this exact photo.
+async function gitSha(base64) {
+  const bin = atob(base64), head = new TextEncoder().encode(`blob ${bin.length}\0`);
+  const all = new Uint8Array(head.length + bin.length);
+  all.set(head);
+  for (let i = 0; i < bin.length; i++) all[head.length + i] = bin.charCodeAt(i);
+  return [...new Uint8Array(await crypto.subtle.digest('SHA-1', all))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 export class GitHub {
   constructor({ owner, repo, branch = 'main', token }) {
     Object.assign(this, { owner, repo, branch: branch || 'main', token });
@@ -72,7 +81,13 @@ export class GitHub {
     if (overwrite) { const s = await this.sha(path); if (s) body.sha = s; }
     const r = await this.req('PUT', this.url(path), body);
     if (r.status === 200 || r.status === 201) return 'ok';
-    if (r.status === 422 && !overwrite) return 'ok';     // already there: an earlier try landed
+    if (r.status === 422 && !overwrite) {
+      // Something already has this name. Only call it done if it is this exact photo (an earlier
+      // try landed); otherwise keep ours on the phone and say so, never drop it.
+      const there = await this.sha(path);
+      if (there && there === await gitSha(content)) return 'ok';
+      if (there) throw new Error(`${path.split('/')[2]} is already used by another card. Photos are safe on the phone.`);
+    }
     if (r.status === 409) return 'retry';
     if (r.status === 401) return 'auth';
     throw new Error(`${r.status} ${r.json?.message || ''}`);

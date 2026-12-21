@@ -320,11 +320,22 @@ function toast(t) { const el = $('#toast'); el.textContent = t; el.classList.add
 async function keepAwake() { try { await navigator.wakeLock?.request('screen'); } catch {} }
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && running) keepAwake(); });
 
+// Never reuse a card number that is already on GitHub (e.g. after clearing Safari data).
+async function skipUsedSlots() {
+  if (!gh().ok) return;
+  try {
+    const names = await Promise.race([gh().list(`inbox/${S.box}`), new Promise((r) => setTimeout(() => r([]), 4000))]);
+    const max = names.map((n) => parseInt(n.slice(S.box.length), 10)).filter((x) => !isNaN(x)).reduce((a, b) => Math.max(a, b), 0);
+    if (S.nextSlot <= max) { S.nextSlot = max + 1; save(); render(); }
+  } catch {}   // offline: numbering continues from the phone's own count
+}
+
 $('#btn-start').onclick = async () => {
   beep([440], 0.01);   // unlocks audio on iOS
   if (S.voice && 'speechSynthesis' in window) speechSynthesis.speak(new SpeechSynthesisUtterance(''));
   try {
     await startCamera();
+    if (!DEMO) await skipUsedSlots();
     document.body.classList.add('running');
     layoutPreview();
     running = true; mode = 'calibrate'; det = null; keepAwake(); loop();
