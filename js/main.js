@@ -1,7 +1,7 @@
 import { CardDetector, CaptureFlow } from './detector.js';
 import { queue, GitHub, Uploader } from './store.js';
 
-const APP = 'capture-3.0';
+const APP = 'capture-3.1';
 const $ = (s) => document.querySelector(s);
 const AW = 160;                     // analysis long side (px)
 const OUT_MAX = 3200;               // long side of saved photos (eBay zoom wants 1600+; this leaves room)
@@ -9,8 +9,9 @@ const JPEG_Q = 0.93;
 const DEMO = new URLSearchParams(location.search).has('demo');
 
 // ------------------------------------------------------------ settings
-const DEF = { owner: '', repo: 'postcard-inbox', branch: 'main', token: '', box: 'A', nextSlot: 1, boxSize: 100, camera: '', rotate: 'auto', speed: 'normal', voice: true, single: false, auto: true, debug: false };
+const DEF = { owner: '', repo: 'postcard-inbox', branch: 'main', token: '', box: 'A', nextSlot: 1, boxSize: 100, camera: '', rotate: 'auto', speed: 'normal', voice: true, single: false, auto: false, debug: false };
 const S = Object.assign({}, DEF, JSON.parse(localStorage.getItem('pc.settings') || '{}'));
+if (!S.manualFirst) { S.auto = false; S.manualFirst = true; }     // Manual works better by hand; Auto is one tap away
 if (S.rotate === 0 || S.rotate === '0') S.rotate = 'auto';   // v1 default -> v2 auto
 const save = () => localStorage.setItem('pc.settings', JSON.stringify(S));
 const gh = () => new GitHub(S);
@@ -186,30 +187,22 @@ async function shoot(blob) {
     if (!best || sh > best.sh) { best?.bmp.close(); best = { sh, bmp: await createImageBitmap(full), k, w, h }; }
     await new Promise((r) => setTimeout(r, 60));
   }
-  const { bmp, k } = best;
+  const { bmp } = best;
   const out = document.createElement('canvas');
   const o = out.getContext('2d');
   o.imageSmoothingQuality = 'high';
-  if (blob) {
-    let a = blob.angle; while (a > Math.PI / 4) a -= Math.PI / 2; while (a <= -Math.PI / 4) a += Math.PI / 2;
-    const longHoriz = Math.abs(Math.cos(blob.angle)) >= Math.abs(Math.sin(blob.angle));
-    const pad = 1.06;   // keep a sliver of background so buyers can see the corners
-    const ow = (longHoriz ? blob.L : blob.S) * k * pad, oh = (longHoriz ? blob.S : blob.L) * k * pad;
-    const sc = Math.min(1, OUT_MAX / Math.max(ow, oh));
-    out.width = Math.round(ow * sc); out.height = Math.round(oh * sc);
-    o.translate(out.width / 2, out.height / 2); o.rotate(-a); o.scale(sc, sc);
-    o.drawImage(bmp, -blob.cx * k, -blob.cy * k);
-  } else {
-    // Guide area plus generous room; the Mac finds the exact edges and straightens it.
-    const g = guideRect(best.w, best.h), m = g.w * 0.09;
-    const x0 = Math.max(0, g.x - m), y0 = Math.max(0, g.y - m), x1 = Math.min(best.w, g.x + g.w + m), y1 = Math.min(best.h, g.y + g.h + m);
-    const sc = Math.min(1, OUT_MAX / Math.max(x1 - x0, y1 - y0));
-    out.width = Math.round((x1 - x0) * sc); out.height = Math.round((y1 - y0) * sc);
-    o.drawImage(bmp, x0, y0, x1 - x0, y1 - y0, 0, 0, out.width, out.height);
-  }
+  // Never trim or rotate to a detected card here: a wrong guess loses the card's edges for good.
+  // Manual saves the guide area plus room; Auto (card sits off-center on the stand) saves the whole
+  // picture. The Mac finds the exact edges and straightens it, and always keeps this photo.
+  const g = guideRect(best.w, best.h), m = g.w * 0.09;
+  const [x0, y0, x1, y1] = S.auto ? [0, 0, best.w, best.h]
+    : [Math.max(0, g.x - m), Math.max(0, g.y - m), Math.min(best.w, g.x + g.w + m), Math.min(best.h, g.y + g.h + m)];
+  const sc = Math.min(1, (S.auto ? 4032 : OUT_MAX) / Math.max(x1 - x0, y1 - y0));
+  out.width = Math.round((x1 - x0) * sc); out.height = Math.round((y1 - y0) * sc);
+  o.drawImage(bmp, x0, y0, x1 - x0, y1 - y0, 0, 0, out.width, out.height);
   bmp.close();     // free the full-size frame now: hundreds of these would crash a phone
   const jpg = await new Promise((r) => out.toBlob(r, 'image/jpeg', JPEG_Q));
-  return { jpg, w: out.width, h: out.height, sharp: Math.round(best.sh), cropped: !!blob };
+  return { jpg, w: out.width, h: out.height, sharp: Math.round(best.sh), cropped: false };
 }
 
 // ------------------------------------------------------------ capture state
