@@ -117,9 +117,12 @@ export class CardDetector {
     this.dilate(m, this.tmp); this.erode(this.tmp, m);
     this.erode(m, this.tmp); this.dilate(this.tmp, m);
 
+    // If much of the outer ring changed, the phone itself moved: nothing below can be trusted.
+    let ringHit = 0; for (const i of this.ring) if (this.dist[i] > thr[i]) ringHit++;
     const blob = this.largestBlob(m);
     const res = { motion, gain: k, present: false, blob, coverage: cnt / n, mask: m };
     const af = blob ? blob.area / n : 0;
+    if (ringHit > this.ring.length * 0.4) { res.reason = 'moved'; return res; }
     res.empty = af < 0.008 && res.coverage < 0.02;
     if (res.empty && motion < 3 + this.noiseMean) this.updateBg(rgb, k);
     if (!blob || af < o.minArea) { res.reason = res.empty ? 'empty' : 'small'; return res; }

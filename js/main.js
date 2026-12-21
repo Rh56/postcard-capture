@@ -1,7 +1,7 @@
 import { CardDetector, CaptureFlow } from './detector.js';
 import { queue, GitHub, Uploader } from './store.js';
 
-const APP = 'capture-2.0';
+const APP = 'capture-3.0';
 const $ = (s) => document.querySelector(s);
 const AW = 160;                     // analysis long side (px)
 const OUT_MAX = 3200;               // long side of saved photos (eBay zoom wants 1600+; this leaves room)
@@ -99,6 +99,7 @@ const fctx = full.getContext('2d', { willReadFrequently: true });
 // picture's "up" is your left, so turn it 90 degrees counterclockwise (= 270 clockwise).
 function rotation() {
   if (S.rotate !== 'auto') return ((parseInt(S.rotate, 10) % 360) + 360) % 360;
+  if (!S.auto) return 0;                       // hand-held: show and save exactly what you see
   return video.videoHeight > video.videoWidth ? 270 : 0;
 }
 
@@ -120,15 +121,42 @@ function grabRGB() {
   return { rgb: sctx.getImageData(0, 0, w, h).data, w, h };
 }
 
-// Show the live preview turned the same way as the photos.
+// Show the live preview in the camera's true shape (never stretched), turned like the photos.
 function layoutPreview() {
-  const box = $('.viewer'), rot = rotation();
-  const W = box.clientWidth, H = box.clientHeight;
-  if (rot % 180) { video.style.width = H + 'px'; video.style.height = W + 'px'; }
-  else { video.style.width = W + 'px'; video.style.height = H + 'px'; }
-  video.style.left = '50%'; video.style.top = '50%';
-  video.style.transform = `translate(-50%,-50%) rotate(${rot}deg)`;
+  const box = $('.viewer'), rot = rotation(), vw = video.videoWidth || 4, vh = video.videoHeight || 3;
+  const ar = rot % 180 ? vh / vw : vw / vh;
+  const land = innerWidth > innerHeight;
+  box.style.width = ''; box.style.height = '';
+  const cs = getComputedStyle(document.body);
+  const colW = land ? parseFloat(cs.gridTemplateColumns) : document.body.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  const maxH = land ? innerHeight - 56 : innerHeight * 0.52;
+  const W = Math.round(Math.min(colW, maxH * ar)), H = Math.round(W / ar);
+  Object.assign(box.style, { width: W + 'px', height: H + 'px', maxHeight: 'none', maxWidth: 'none', aspectRatio: 'auto' });
+  Object.assign(video.style, { width: (rot % 180 ? H : W) + 'px', height: (rot % 180 ? W : H) + 'px', left: '50%', top: '50%', transform: `translate(-50%,-50%) rotate(${rot}deg)` });
 }
+video.addEventListener('resize', () => running && layoutPreview());     // phone was turned
+
+// The card outline drawn on screen: a postcard shape (5.5 x 3.5 in), centered.
+const CARD_AR = 5.5 / 3.5;
+function guideRect(w, h) {
+  const gw = Math.min(w * 0.88, h * 0.80 * CARD_AR), gh = gw / CARD_AR;
+  return { x: (w - gw) / 2, y: (h - gh) / 2, w: gw, h: gh };
+}
+// Only crop to a detected card when it is clearly a whole card inside the frame.
+function trusted(b, w, h) {
+  if (!b || b.rectFit < 0.9 || b.rectFit > 1.08 || b.aspect < 1.25 || b.aspect > 1.85) return false;
+  const c = Math.cos(b.angle), n = Math.sin(b.angle), L = b.L * 0.53, H = b.S * 0.53;
+  return [[L, H], [L, -H], [-L, H], [-L, -H]].every(([x, y]) => { const X = b.cx + x * c - y * n, Y = b.cy + x * n + y * c; return X >= 0 && Y >= 0 && X <= w && Y <= h; });
+}
+// Color fingerprint of the guide area: catches shooting the same side twice.
+function colorPrint() {
+  const { rgb, w, h } = grabRGB(), g = guideRect(w, h), H = new Float32Array(64); let n = 0;
+  for (let y = Math.ceil(g.y); y < g.y + g.h; y++) for (let x = Math.ceil(g.x); x < g.x + g.w; x++) {
+    const i = (y * w + x) * 4; H[(rgb[i] >> 6) * 16 + (rgb[i + 1] >> 6) * 4 + (rgb[i + 2] >> 6)]++; n++;
+  }
+  return H.map((v) => v / n);
+}
+const samePrint = (a, b) => a && b && a.reduce((s, v, i) => s + Math.min(v, b[i]), 0) > 0.85;
 window.addEventListener('resize', () => running && layoutPreview());
 
 // Variance of the Laplacian on a crop: higher = sharper.
@@ -151,11 +179,11 @@ function sharpness(ctx, cx, cy, size) {
 async function shoot(blob) {
   const fullLong = Math.max(video.videoWidth, video.videoHeight);
   let best = null;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const [w, h] = drawRotated(fctx, full, fullLong);
     const k = w / small.width;
     const sh = blob ? sharpness(fctx, blob.cx * k, blob.cy * k, Math.min(500, blob.S * k * 0.6)) : sharpness(fctx, w / 2, h / 2, 500);
-    if (!best || sh > best.sh) best = { sh, bmp: await createImageBitmap(full), k, w, h };
+    if (!best || sh > best.sh) { best?.bmp.close(); best = { sh, bmp: await createImageBitmap(full), k, w, h }; }
     await new Promise((r) => setTimeout(r, 60));
   }
   const { bmp, k } = best;
@@ -172,12 +200,16 @@ async function shoot(blob) {
     o.translate(out.width / 2, out.height / 2); o.rotate(-a); o.scale(sc, sc);
     o.drawImage(bmp, -blob.cx * k, -blob.cy * k);
   } else {
-    const sc = Math.min(1, OUT_MAX / Math.max(best.w, best.h));
-    out.width = Math.round(best.w * sc); out.height = Math.round(best.h * sc);
-    o.drawImage(bmp, 0, 0, out.width, out.height);
+    // Guide area plus generous room; the Mac finds the exact edges and straightens it.
+    const g = guideRect(best.w, best.h), m = g.w * 0.09;
+    const x0 = Math.max(0, g.x - m), y0 = Math.max(0, g.y - m), x1 = Math.min(best.w, g.x + g.w + m), y1 = Math.min(best.h, g.y + g.h + m);
+    const sc = Math.min(1, OUT_MAX / Math.max(x1 - x0, y1 - y0));
+    out.width = Math.round((x1 - x0) * sc); out.height = Math.round((y1 - y0) * sc);
+    o.drawImage(bmp, x0, y0, x1 - x0, y1 - y0, 0, 0, out.width, out.height);
   }
+  bmp.close();     // free the full-size frame now: hundreds of these would crash a phone
   const jpg = await new Promise((r) => out.toBlob(r, 'image/jpeg', JPEG_Q));
-  return { jpg, w: out.width, h: out.height, sharp: Math.round(best.sh), thumb: out.toDataURL('image/jpeg', 0.6), cropped: !!blob };
+  return { jpg, w: out.width, h: out.height, sharp: Math.round(best.sh), cropped: !!blob };
 }
 
 // ------------------------------------------------------------ capture state
@@ -195,6 +227,7 @@ function nextBox(b) {
 
 async function onShoot(side, r) {
   busy = true;
+  if (!trusted(r.blob, small.width, small.height)) r = { ...r, blob: null };
   const flash = $('#flash'); flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
   beep([1400], 0.05);
   try {
@@ -212,7 +245,9 @@ async function onShoot(side, r) {
     const base = `inbox/${current.box}/${current.id}`;
     if (!DEMO) await queue.add({ key: `${current.id}/${side}`, path: `${base}/${side}.jpg`, blob: shot.jpg, overwrite: !!current.retake });
     else (window.demoShots ||= []).push({ id: current.id, side, w: shot.w, h: shot.h, cropped: shot.cropped, url: URL.createObjectURL(shot.jpg) });
-    $(`#last-${side}`).src = shot.thumb;
+    const small = $(`#last-${side}`); if (small.src.startsWith('blob:')) URL.revokeObjectURL(small.src);
+    small.src = URL.createObjectURL(shot.jpg);
+    if (shot.sharp < 40) toast('That one may be blurry. Tap its small picture to check, Redo last to retake');
     $('#last-id').textContent = current.id;
     flow.shot(side, r.sig || null);
     if (!r.blob) flow.state = side === 'front' && !S.single ? 'back' : 'front';
@@ -247,7 +282,13 @@ const hint = (reason) => ({ edge: 'Hand in view: let go of the card', shape: 'Ha
 let lastR = null, lastEv = null, moving = 0;
 function loop() {
   if (!running) return;
-  if (!busy && video.readyState >= 2) {
+  if (!S.auto && video.readyState >= 2) {
+    const back = flow.state === 'back', id = back ? current?.id : cardId(S.nextSlot > S.boxSize ? 1 : S.nextSlot);
+    drawGuide(back ? 'BACK of card' : 'FRONT of card');
+    if (busy) setStatus('busy', 'Hold still', 'Taking the photo');
+    else if (flow.paused) setStatus('paused', 'Paused', 'Tap Resume');
+    else setStatus(back ? 'flip' : 'manual', back ? 'Flip it' : 'Front side', back ? `${id} back: fit corners, tap` : `${id}: fit corners, tap`);
+  } else if (!busy && video.readyState >= 2) {
     const { rgb, w, h } = grabRGB();
     if (!det || det.w !== w || det.h !== h) { det = new CardDetector(w, h); mode = 'calibrate'; layoutPreview(); }
     if (mode === 'calibrate') {
@@ -259,13 +300,11 @@ function loop() {
       const ev = flow.step(r);
       lastR = r; lastEv = ev;
       // the whole picture keeps changing with no card: the phone itself is moving
-      moving = !r.present && r.coverage > 0.25 ? moving + 1 : 0;
+      moving = r.reason === 'moved' ? moving + 1 : 0;
       drawOverlay(r, ev);
       const back = flow.state === 'back';
       const nextId = current?.retake && !current.sides.front ? current.id : cardId(S.nextSlot > S.boxSize ? 1 : S.nextSlot);
-      if (!S.auto && ev.type !== 'paused') {
-        setStatus('manual', back ? 'Back side' : 'Front side', `Tap the picture to shoot ${back ? current?.id + ' back' : nextId}`);
-      } else if (moving > 12) setStatus('unsure', 'Phone is moving', 'Put it on the stand, or switch to Manual');
+      if (moving > 12) setStatus('unsure', 'Phone moved', 'On the stand: tap Recalibrate. In your hand: tap Auto to switch to Manual');
       else if (ev.type === 'shoot') { (window.pcLog ||= []).push({ t: +(performance.now() / 1000).toFixed(2), side: ev.side, local: +(r.localMotion ?? -1).toFixed(2), aspect: +r.blob.aspect.toFixed(2), fit: +r.blob.rectFit.toFixed(2), dist: +ev.dist?.toFixed?.(2) }); onShoot(ev.side, r); }
       else if (ev.type === 'paused') setStatus('paused', 'Paused', 'Tap Resume');
       else if (ev.type === 'settling') setStatus('settling', 'Hold still', back ? `${current?.id || ''} back` : `${nextId} front`);
@@ -278,18 +317,44 @@ function loop() {
   setTimeout(loop, 70);
 }
 
-// Manual shutter: tap the picture. Crops to the card if one is found, else keeps the whole frame.
+// Manual shutter: tap the picture.
+let lastPrint = null, forceUntil = 0, lastTap = 0;
 async function manualShoot() {
-  if (!running || busy || mode !== 'run') return;
-  const side = flow.state;
-  const r = lastR?.present ? lastR : { blob: null, sig: null };
-  await onShoot(side, r);
+  if (!running || busy || Date.now() - lastTap < 700) return;
+  lastTap = Date.now();
+  const side = flow.state, print = colorPrint();
+  if (side === 'back' && samePrint(print, lastPrint) && Date.now() > forceUntil) {
+    forceUntil = Date.now() + 5000;
+    beep([300, 220], 0.12);
+    return toast('That still looks like the front. Flip the card, or tap again to keep it');
+  }
+  forceUntil = 0;
+  await onShoot(side, S.auto && lastR?.present ? lastR : { blob: null, sig: null });
+  lastPrint = flow.state === 'back' ? print : null;
+}
+function drawGuide(label) {
+  const vw = ov.clientWidth, vh = ov.clientHeight, dpr = Math.min(3, devicePixelRatio || 1);
+  if (ov.width !== Math.round(vw * dpr)) { ov.width = Math.round(vw * dpr); ov.height = Math.round(vh * dpr); }
+  octx.setTransform(dpr, 0, 0, dpr, 0, 0); octx.clearRect(0, 0, vw, vh);
+  const g = guideRect(vw, vh), k = Math.min(28, g.h / 4), col = flow.state === 'back' ? '#5aa9ff' : '#ffffff';
+  octx.fillStyle = 'rgba(0,0,0,.35)';
+  octx.beginPath(); octx.rect(0, 0, vw, vh); octx.rect(g.x, g.y, g.w, g.h); octx.fill('evenodd');
+  octx.strokeStyle = col; octx.lineWidth = 4; octx.lineCap = 'round';
+  for (const [x, y, sx, sy] of [[g.x, g.y, 1, 1], [g.x + g.w, g.y, -1, 1], [g.x, g.y + g.h, 1, -1], [g.x + g.w, g.y + g.h, -1, -1]]) {
+    octx.beginPath(); octx.moveTo(x + sx * k, y); octx.lineTo(x, y); octx.lineTo(x, y + sy * k); octx.stroke();
+  }
+  octx.font = '600 15px -apple-system, sans-serif'; octx.textAlign = 'center';
+  const tw = octx.measureText(label).width + 22;
+  octx.fillStyle = col; octx.beginPath(); octx.rect(vw / 2 - tw / 2, g.y + g.h - 34, tw, 26); octx.fill();
+  octx.fillStyle = '#141414'; octx.fillText(label, vw / 2, g.y + g.h - 16);
+  octx.textAlign = 'start'; octx.setTransform(1, 0, 0, 1, 0, 0);
 }
 
 const ov = $('#overlay'), octx = ov.getContext('2d');
 const mc = document.createElement('canvas'), mctx = mc.getContext('2d');
 function drawOverlay(r, ev) {
   const vw = ov.clientWidth, vh = ov.clientHeight;
+  octx.setTransform(1, 0, 0, 1, 0, 0);
   if (ov.width !== vw || ov.height !== vh) { ov.width = vw; ov.height = vh; }
   octx.clearRect(0, 0, vw, vh);
   if (!det) return;
@@ -358,7 +423,9 @@ $('#btn-start').onclick = async () => {
   } catch (e) { toast('Camera error: ' + e.message); }
 };
 $('#btn-pause').onclick = () => { flow.paused = !flow.paused; render(); };
-$('#btn-auto').onclick = () => { S.auto = !S.auto; save(); render(); toast(S.auto ? 'Auto: shoots when the card is still' : 'Manual: tap the picture to shoot'); };
+$('#btn-auto').onclick = () => { S.auto = !S.auto; save(); det = null; mode = 'calibrate'; layoutPreview(); render(); toast(S.auto ? 'Auto: shoots when the card is still' : 'Manual: line the card up in the corners and tap'); };
+for (const k of ['front', 'back']) $(`#last-${k}`).onclick = (e) => { $('#big-photo img').src = e.target.src; $('#big-photo').classList.add('open'); };
+$('#big-photo').onclick = () => $('#big-photo').classList.remove('open');
 $('.viewer').addEventListener('click', (e) => { if (e.target.id !== 'btn-start') manualShoot(); });
 $('#btn-recal').onclick = () => { mode = 'calibrate'; det = null; toast('Clear the bed: relearning background'); };
 $('#btn-single').onclick = () => { S.single = !S.single; save(); flow.o.singleSided = S.single; render(); toast(S.single ? 'Front only: one photo per card' : 'Front and back'); };
