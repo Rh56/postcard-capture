@@ -49,16 +49,32 @@ async function listCameras() {
   if (pick) sel.value = pick.deviceId;
   return pick?.deviceId;
 }
+// Open a camera, falling back to simpler requests. iPhones change camera IDs between sessions,
+// so a saved ID can be stale ("Invalid constraint"); that must never stop the app.
+async function openCamera(id) {
+  const size = { width: { ideal: 4032 }, height: { ideal: 3024 } };
+  const tries = [...(id ? [{ ...size, deviceId: { exact: id } }] : []), { ...size, facingMode: { ideal: 'environment' } }, { facingMode: 'environment' }, true];
+  let err;
+  for (const v of tries) {
+    try { return await navigator.mediaDevices.getUserMedia({ audio: false, video: v }); }
+    catch (e) { err = e; if (e.name === 'NotAllowedError') break; }     // permission refused: don't ask again
+  }
+  throw err;
+}
 async function startCamera() {
   if (stream) stream.getTracks().forEach((t) => t.stop());
   if (DEMO) {
     const { demoStream } = await import('./demo.js');
     stream = demoStream();
   } else {
-    const base = { width: { ideal: 4032 }, height: { ideal: 3024 }, aspectRatio: { ideal: 4 / 3 } };
-    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: S.camera ? { ...base, deviceId: { exact: S.camera } } : { ...base, facingMode: { ideal: 'environment' } } });
+    stream = await openCamera(S.camera);
+    // Labels are only readable once a camera is open: now find the plain wide back camera.
     const id = await listCameras();
-    if (id && !S.camera && stream.getVideoTracks()[0].getSettings().deviceId !== id) { S.camera = id; save(); return startCamera(); }
+    if (id && stream.getVideoTracks()[0].getSettings().deviceId !== id) {
+      stream.getTracks().forEach((t) => t.stop());        // iOS runs one camera at a time
+      stream = await openCamera(id);
+    }
+    S.camera = stream.getVideoTracks()[0].getSettings().deviceId || ''; save();
   }
   track = stream.getVideoTracks()[0];
   if (!DEMO) {   // ask for the full 12 MP sensor if iOS gave us less

@@ -1,5 +1,5 @@
 // Network-first app shell cache: new versions load when online, the app still opens offline.
-const CACHE = 'capture-v3';
+const CACHE = 'capture-v4';
 const SHELL = ['./', 'index.html', 'js/main.js', 'js/detector.js', 'js/store.js', 'js/demo.js', 'manifest.webmanifest', 'icon.png'];
 self.addEventListener('install', (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
