@@ -467,6 +467,31 @@ $('#set-close').onclick = async () => {
   if (running) { if (camChanged) await startCamera(); mode = 'calibrate'; det = null; layoutPreview(); }
   render(); uploader.kick();
 };
+// Start numbering again at 001, only when nothing in this box is on GitHub or waiting on the phone.
+$('#set-restart').onclick = async () => {
+  const say_ = (t) => { $('#restart-msg').textContent = t; };
+  const box = $('#set-box').value.trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || 'A';
+  say_('Checking…');
+  try {
+    const waiting = await queue.count();
+    if (waiting) return say_(`${waiting} photo files are still waiting to upload. Let "To upload" reach 0 first.`);
+    if (current) return say_('A card is half done. Shoot its back first.');
+    if (gh().ok) {
+      const t = await gh().test();
+      if (!t.ok) return say_(`Couldn't check GitHub: ${t.msg}`);
+      const r = await gh().req('GET', gh().url(`inbox/${box}`) + `?ref=${gh().branch}`);
+      if (r.status !== 200 && r.status !== 404) return say_(`Couldn't check GitHub (${r.status}). Try again.`);
+      const left = r.status === 200 && Array.isArray(r.json) ? r.json.length : 0;
+      if (left) return say_(`Box ${box} still has ${left} card${left === 1 ? '' : 's'}. Delete them in the dashboard on your Mac, then tap this again.`);
+    }
+    S.box = box; S.nextSlot = 1; save();
+    $('#set-nextSlot').value = 1; session = 0;
+    $('#last-id').textContent = '—';
+    for (const k of ['front', 'back']) $(`#last-${k}`).removeAttribute('src');
+    render();
+    say_(`Done. The next card is ${cardId(1)}.`);
+  } catch (e) { say_('Couldn\'t check: ' + e.message); }
+};
 $('#set-test').onclick = async () => {
   const g = new GitHub({ owner: $('#set-owner').value.trim(), repo: $('#set-repo').value.trim(), branch: $('#set-branch').value.trim(), token: $('#set-token').value.trim() });
   $('#set-msg').textContent = 'Checking…';
